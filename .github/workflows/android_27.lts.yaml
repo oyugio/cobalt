@@ -84,18 +84,18 @@ jobs:
         run: |
           echo "Before cleanup:"
           df -h /
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" /usr/local/lib/android /usr/share/swift /usr/local/.ghcup
-          sudo apt-get clean
+          rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" /usr/local/lib/android /usr/share/swift /usr/local/.ghcup
+          apt-get clean
           echo "After cleanup:"
           df -h /
 
       # DENGE: Swap (Sanal RAM) ekleme
       - name: Setup Swap Space (12GB)
         run: |
-          sudo fallocate -l 12G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=12288
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          fallocate -l 12G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=12288
+          chmod 600 /swapfile
+          mkswap /swapfile
+          swapon /swapfile
           echo "====> Swap space activated:"
           free -h
 
