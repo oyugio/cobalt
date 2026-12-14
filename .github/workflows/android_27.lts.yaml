@@ -1,0 +1,471 @@
+name: Build Cobalt APK (27.lts.30)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target Architecture'
+        required: true
+        default: 'android-arm'
+        type: choice
+        options:
+          - android-arm
+          - android-arm64
+      build_type:
+        description: 'Build Type'
+        required: true
+        default: 'qa'
+        type: choice
+        options:
+          - qa
+          - gold
+          - devel
+      fast_build:
+        description: 'Fast Build: symbol_level=0 + no LTO/warnings/generated-code formatting; keeps all runtime features'
+        required: true
+        default: true
+        type: boolean
+      run_iteration:
+        description: 'Iteration count'
+        required: false
+        default: '1'
+      lean_build:
+        description: 'Lean build: disable V8 WebAssembly'
+        required: false
+        default: false
+        type: boolean
+      runner_label:
+        description: 'Runner label'
+        required: false
+        default: 'ubuntu-22.04'
+        type: string
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        default: 360
+        type: number
+      source_ref:
+        description: 'Fork branch or commit SHA overlaid on top of 27.lts.30 (empty = pristine upstream)'
+        required: false
+        default: ''
+        type: string
+
+env:
+  COBALT_VERSION: '27.lts.30'
+  UPSTREAM_REPO: 'https://github.com/youtube/cobalt.git'
+  DEPOT_TOOLS_UPDATE: '0'
+  DEPOT_TOOLS_BOOTSTRAP_PYTHON3: '0'
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  build:
+    name: Build 27.lts.30 - ${{ inputs.platform }} (${{ inputs.build_type }}) [Iter ${{ inputs.run_iteration }}]
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    container:
+      image: ubuntu:22.04
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    concurrency:
+      group: cobalt-27.lts.30-${{ inputs.platform }}-${{ inputs.build_type }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Record Start Time
+        run: echo "START_TIME=$(date +%s)" >> "$GITHUB_ENV"
+
+      # DENGE: Disk alanı temizliği
+      - name: Free Disk Space (Aggressive)
+        run: |
+          echo "Before cleanup:"
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" /usr/local/lib/android /usr/share/swift /usr/local/.ghcup
+          sudo apt-get clean
+          echo "After cleanup:"
+          df -h /
+
+      # DENGE: Swap (Sanal RAM) ekleme
+      - name: Setup Swap Space (12GB)
+        run: |
+          sudo fallocate -l 12G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=12288
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          echo "====> Swap space activated:"
+          free -h
+
+      - name: Install System Dependencies, 32-bit Arch & ccache
+        run: |
+          set -euo pipefail
+          cat > /usr/local/bin/retry <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          attempts="${1:?attempts}"; delay="${2:?delay}"; shift 2
+          for i in $(seq 1 "$attempts"); do
+            "$@" && exit 0
+            rc=$?
+            if [ "$i" -eq "$attempts" ]; then exit "$rc"; fi
+            echo "retry ${i}/${attempts} failed (rc=${rc}); sleeping ${delay}s..." >&2
+            sleep "$delay"
+          done
+          SH
+          chmod +x /usr/local/bin/retry
+          export DEBIAN_FRONTEND=noninteractive
+          dpkg --add-architecture i386
+          retry 3 5 apt-get update
+          retry 3 5 apt-get install -qq -y --no-install-recommends \
+            ca-certificates curl git gnupg python3 python3-setuptools python3-pil python-is-python3 \
+            unzip zip wget xz-utils pkg-config build-essential \
+            gperf bison flex \
+            gcc-multilib g++-multilib \
+            libc6:i386 libstdc++6:i386 libgcc-s1:i386 \
+            ninja-build openjdk-17-jdk-headless ccache
+          curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+            https://github.com/cli/cli/releases/download/v2.63.0/gh_2.63.0_linux_amd64.tar.gz \
+            | tar -xz -C /usr/local --strip-components=1
+
+      - name: Configure Git
+        run: |
+          git config --global --add safe.directory "*"
+          git config --global core.fsync none
+          git config --global core.preloadIndex true
+          git config --global core.untrackedCache true
+          git config --global gc.auto 0
+
+      - name: Restore Compiler & Build Cache
+        id: cache-restore
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            depot_tools
+          key: build-cobalt-27lts30-${{ inputs.platform }}-${{ inputs.build_type }}
+          restore-keys: |
+            build-cobalt-27lts30-${{ inputs.platform }}-${{ inputs.build_type }}-
+            build-cobalt-27lts30-${{ inputs.platform }}-
+
+      - name: Set up Depot Tools
+        run: |
+          set -euo pipefail
+          if [ ! -d "$PWD/depot_tools/.git" ]; then
+            rm -rf "$PWD/depot_tools"
+            retry 3 5 git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          else
+            echo "====> Reusing cached depot_tools"
+          fi
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Clone and Pin Upstream Source
+        run: |
+          set -euo pipefail
+          TAG="${COBALT_VERSION}"
+
+          # Resolve the commit the tag points to (peeled, so annotated tags work too)
+          SHA="$(git ls-remote --tags "${UPSTREAM_REPO}" "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n1)"
+          if [ -z "${SHA}" ]; then
+            SHA="$(git ls-remote --tags "${UPSTREAM_REPO}" "refs/tags/${TAG}" | awk '{print $1}' | head -n1)"
+          fi
+          if [ -z "${SHA}" ]; then
+            echo "::error::Tag ${TAG} not found in ${UPSTREAM_REPO}"
+            exit 1
+          fi
+          echo "SOURCE_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "Pinned ${TAG} -> ${SHA}"
+
+          rm -rf src
+          retry 3 10 git clone --depth=1 --branch "${TAG}" "${UPSTREAM_REPO}" src
+
+          ACTUAL="$(git -C src rev-parse HEAD)"
+          if [ "${ACTUAL}" != "${SHA}" ]; then
+            echo "::error::Checked out ${ACTUAL} but ${TAG} resolves to ${SHA}"
+            exit 1
+          fi
+
+          BRANCH="$(git -C src rev-parse --abbrev-ref HEAD)"
+          DESCRIBE="$(git -C src describe --tags --always 2>/dev/null || true)"
+          if [ -z "${DESCRIBE}" ]; then
+            DESCRIBE="$(git -C src tag --points-at HEAD | head -n1)"
+          fi
+          echo "rev-parse --abbrev-ref HEAD -> ${BRANCH}"
+          echo "describe --tags --always -> ${DESCRIBE}"
+
+          # A clone of a tag is a detached HEAD, so BRANCH is expected to be "HEAD".
+          if [ "${BRANCH}" != "HEAD" ]; then
+            echo "::error::Expected detached HEAD at ${TAG}, got branch '${BRANCH}'"
+            exit 1
+          fi
+          case "${DESCRIBE}" in
+            "${TAG}"|"${TAG}-"*) ;;
+            *) echo "::error::Source is not at ${TAG} (describe=${DESCRIBE})"; exit 1 ;;
+          esac
+          echo "Source verified: ${TAG} @ ${ACTUAL} (detached HEAD)"
+
+      - name: Sync Dependencies
+        run: |
+          set -euo pipefail
+          cat << GCLIENT_EOF > .gclient
+          solutions = [
+            {
+              "name": "src",
+              "url": "${UPSTREAM_REPO}",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+            },
+          ]
+          target_os = ['android']
+          GCLIENT_EOF
+          retry 3 10 gclient sync --no-history
+
+      - name: Apply Fork Overlay (optional)
+        env:
+          FORK_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FORK_REF}" ]; then
+            echo "No source_ref provided; building pristine ${COBALT_VERSION} @ ${SOURCE_SHA}."
+            exit 0
+          fi
+
+          FORK_REPO="https://github.com/${{ github.repository }}.git"
+          git -C src remote remove fork >/dev/null 2>&1 || true
+          git -C src remote add fork "${FORK_REPO}"
+          retry 3 10 git -C src fetch --depth=1 fork "${FORK_REF}"
+
+          if ! BASE="$(git -C src merge-base "${SOURCE_SHA}" FETCH_HEAD 2>/dev/null)"; then
+            echo "::warning::Could not verify ancestry between ${COBALT_VERSION} and ${FORK_REF} (shallow clone); relying on clean patch application and a successful build"
+          elif [ "${BASE}" != "${SOURCE_SHA}" ]; then
+            echo "::error::${SOURCE_SHA} is not an ancestor of ${FORK_REF}"
+            exit 1
+          fi
+
+          PATCH="${GITHUB_WORKSPACE}/fork-overlay.patch"
+          git -C src diff --binary "${SOURCE_SHA}" FETCH_HEAD > "${PATCH}"
+          if [ ! -s "${PATCH}" ]; then
+            echo "Fork ref ${FORK_REF} matches ${COBALT_VERSION}; nothing to apply."
+            exit 0
+          fi
+
+          if ! git -C src apply --binary "${PATCH}"; then
+            echo "::error::Overlay patch did not apply cleanly; see ${PATCH}"
+            exit 1
+          fi
+          git -C src -c user.name="cobalt-build" -c user.email="build@localhost" \
+            commit -am "Apply fork overlay from ${FORK_REF}"
+          echo "Applied overlay: $(git -C src rev-parse --short HEAD) from ${FORK_REF}"
+
+          DESCRIBE="$(git -C src describe --tags --always)"
+          echo "describe after overlay -> ${DESCRIBE}"
+          case "${DESCRIBE}" in
+            "${COBALT_VERSION}"|"${COBALT_VERSION}-"*) ;;
+            *) echo "::error::Overlay no longer descends from ${COBALT_VERSION} (describe=${DESCRIBE})"; exit 1 ;;
+          esac
+
+      - name: Restore TizenTube Branding Assets
+        run: |
+          set -euo pipefail
+          cd src
+          ASSETS=(
+            branding/tizentube-icon.png
+            cobalt/shell/android/java/res/drawable-xhdpi/app_banner.png
+          )
+          RESULT_DIR="$(mktemp -d)"
+          IDX=0
+          for asset in "${ASSETS[@]}"; do
+            (
+              mkdir -p "$(dirname "$asset")"
+              URL="${{ github.api_url }}/repos/${{ github.repository }}/contents/$asset?ref=${{ github.sha }}"
+              if curl -fsSL --retry 3 -H 'Accept: application/vnd.github.raw' -H "Authorization: Bearer ${{ github.token }}" "$URL" -o "$asset"; then
+                echo 1 > "$RESULT_DIR/$IDX"
+              else
+                echo 0 > "$RESULT_DIR/$IDX"
+              fi
+            ) &
+            IDX=$((IDX + 1))
+          done
+          wait
+          rm -rf "$RESULT_DIR"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          from PIL import Image
+          banner = Path("cobalt/shell/android/java/res/drawable-xhdpi/app_banner.png")
+          if not banner.is_file() or banner.stat().st_size == 0:
+            banner.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGBA", (320, 180), (0, 0, 0, 0)).save(banner, "PNG")
+          source = Path("branding/tizentube-icon.png")
+          if source.is_file():
+            root = Path("cobalt/shell/android/java/res")
+            for d, size in {"mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96, "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192}.items():
+              p = root / d / "ic_app.png"
+              p.parent.mkdir(parents=True, exist_ok=True)
+              with Image.open(source) as img: img.convert("RGBA").resize((size, size), Image.LANCZOS).save(p, "PNG")
+          PY
+
+      - name: Patch Cobalt Shell Resource List
+        run: |
+          set -euo pipefail
+          cd src
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("cobalt/shell/android/BUILD.gn")
+          text = path.read_text(encoding="utf-8")
+          anchor = '    "java/res/values/colors.xml",\n'
+          branding = ["java/res/drawable-xhdpi/app_banner.png", "java/res/mipmap-hdpi/ic_app.png", "java/res/mipmap-mdpi/ic_app.png", "java/res/mipmap-xhdpi/ic_app.png", "java/res/mipmap-xxhdpi/ic_app.png", "java/res/mipmap-xxxhdpi/ic_app.png"]
+          missing = [e for e in branding if (path.parent / e).is_file() and f'"{e}"' not in text]
+          if missing: path.write_text(text.replace(anchor, "".join(f'    "{e}",\n' for e in missing) + anchor), encoding="utf-8")
+          PY
+
+      - name: Patch Cobalt CSP Allowlist
+        run: |
+          set -euo pipefail
+          cd src
+          CSP_FILE=""
+          for f in "third_party/blink/renderer/core/frame/csp/content_security_policy.cc" "cobalt/csp/directive_list.cc"; do [ -f "$f" ] && CSP_FILE="$f" && break; done
+          if [ -z "$CSP_FILE" ]; then exit 0; fi
+          python3 - "$CSP_FILE" "sponsorblock.inf.re" "sponsor.ajay.app" "dearrow-thumb.ajay.app" "cdn.jsdelivr.net" <<'PY'
+          import sys; from pathlib import Path
+          path = Path(sys.argv[1]); missing = [d for d in sys.argv[2:] if f'"{d}"' not in path.read_text(encoding="utf-8")]
+          if missing:
+            text = path.read_text(encoding="utf-8")
+            block = "\n  static const char* const kAllowList[] = {\n" + "\n".join(f'    "{d}",' for d in missing) + "\n  };\n  for (const char* host : kAllowList) { if (url.Host() == host) return true; }\n"
+            path.write_text(text[:text.find("{", text.find("AllowFromSource("))+1] + block + text[text.find("{", text.find("AllowFromSource("))+1:], encoding="utf-8")
+          PY
+
+      - name: Patch Document Load Event Userscript Injection
+        run: |
+          set -euo pipefail
+          cd src
+          DOC_FILE=""
+          for f in "third_party/blink/renderer/core/dom/document.cc" "cobalt/dom/document.cc"; do [ -f "$f" ] && DOC_FILE="$f" && break; done
+          if [ -z "$DOC_FILE" ] || grep -qF "tizentube-userscript" "$DOC_FILE"; then exit 0; fi
+          python3 - "$DOC_FILE" "https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js" <<'PY'
+          import sys; from pathlib import Path
+          path, url = Path(sys.argv[1]), sys.argv[2]
+          text = path.read_text(encoding="utf-8")
+          for c in ("Document::ImplicitClose()", "DispatchOnLoadEvent()"):
+            pos = text.find(c)
+            if pos != -1:
+              bp = text.find("{", pos)
+              if bp != -1:
+                snippet = f'\n  if (!getElementById(AtomicString("tizentube-userscript"))) {{ Element* script_el = CreateRawElement(html_names::kScriptTag); script_el->setAttribute(html_names::kIdAttr, AtomicString("tizentube-userscript")); script_el->setAttribute(html_names::kAsyncAttr, AtomicString("true")); script_el->setAttribute(html_names::kSrcAttr, AtomicString("{url}")); if (head()) {{ head()->AppendChild(script_el); }} }}\n'
+                path.write_text(text[:bp+1] + snippet + text[bp+1:], encoding="utf-8"); break
+          PY
+
+      - name: Generate GN Build Files & Compile Cobalt APK
+        id: build
+        run: |
+          set -euo pipefail
+          echo "BUILD_OK=false" >> "$GITHUB_ENV"
+          export PATH=$PWD/depot_tools:$PATH
+          cd src
+          OUT_DIR="out/${{ inputs.platform }}_${{ inputs.build_type }}"
+          export CCACHE_DIR=~/.cache/ccache CCACHE_MAXSIZE=4G CCACHE_COMPRESS=true
+          ccache -M 4G && ccache -z
+
+          python3 cobalt/build/gn.py -p ${{ inputs.platform }} -c ${{ inputs.build_type }} --no-rbe --no-check
+
+          if [ "${{ inputs.fast_build }}" = "true" ]; then
+            if grep -qE '^symbol_level' ${OUT_DIR}/args.gn; then
+              sed -i -E 's/^symbol_level[[:space:]]*=.*/symbol_level = 0/' ${OUT_DIR}/args.gn
+            else
+              echo 'symbol_level = 0' >> ${OUT_DIR}/args.gn
+            fi
+          fi
+
+          if [ "${{ inputs.lean_build }}" = "true" ]; then
+            echo 'v8_enable_webassembly = false' >> ${OUT_DIR}/args.gn
+          else
+            echo 'v8_enable_webassembly = true' >> ${OUT_DIR}/args.gn
+          fi
+
+          echo 'cc_wrapper = "ccache"' >> ${OUT_DIR}/args.gn
+          retry 3 5 gn gen ${OUT_DIR}
+
+          NPROC=$(nproc)
+          JOBS=$(( NPROC > 3 ? 3 : NPROC ))
+          echo "====> Compiling with -j${JOBS} of ${NPROC} (fast_build=${{ inputs.fast_build }}, lean_build=${{ inputs.lean_build }})..."
+          set +e
+          timeout 5.25h ninja -C ${OUT_DIR} -j ${JOBS} cobalt_apk 2>&1 | tee -a "${OUT_DIR}/ninja.log"
+          NINJA_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          if [ ${NINJA_EXIT} -eq 0 ]; then
+            echo "====> Build completed successfully!"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          elif [ ${NINJA_EXIT} -eq 124 ]; then
+            echo "::error::Timeout reached"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 124
+          else
+            echo "::error::Build failed (exit ${NINJA_EXIT})"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit ${NINJA_EXIT}
+          fi
+
+      - name: Sign or Verify Final APK
+        id: sign
+        if: steps.build.outputs.ok == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK_FILE=$(find "src/out/${{ inputs.platform }}_${{ inputs.build_type }}" -name "*.apk" | head -n 1)
+          if [ -z "$APK_FILE" ]; then echo "::error::No APK found"; exit 1; fi
+
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "====> Signing with custom keystore..."
+            mkdir -p ~/.android
+            echo "$KEYSTORE_B64" | base64 -d > ~/.android/custom.keystore
+            BUILD_TOOLS_DIR=$(ls -d src/third_party/android_sdk/public/build-tools/* | tail -n 1)
+            java -jar ${BUILD_TOOLS_DIR}/lib/apksigner.jar sign --ks ~/.android/custom.keystore --ks-key-alias ${KEY_ALIAS} --ks-pass env:KS_PASS --key-pass env:KEY_PASS --v1-signing-enabled true --v2-signing-enabled true --out "${APK_FILE}.signed" "$APK_FILE"
+            mv "${APK_FILE}.signed" "$APK_FILE"
+            echo "signed_ok=true" >> "$GITHUB_OUTPUT"
+            echo "release_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No keystore provided. Uploading an UNSIGNED artifact; release will be skipped."
+            echo "signed_ok=false" >> "$GITHUB_OUTPUT"
+            echo "unsigned_ok=true" >> "$GITHUB_OUTPUT"
+            echo "release_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Artifact
+        if: steps.build.outputs.ok == 'true' && (steps.sign.outputs.signed_ok == 'true' || steps.sign.outputs.unsigned_ok == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobalt-${{ env.COBALT_VERSION }}-${{ inputs.platform }}-${{ inputs.build_type }}-apk${{ steps.sign.outputs.signed_ok == 'true' && '' || '-unsigned' }}
+          path: src/out/${{ inputs.platform }}_${{ inputs.build_type }}/**/*.apk
+
+      - name: Save Build Cache
+        if: steps.build.outputs.ok == 'true' && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            depot_tools
+          key: build-cobalt-27lts30-${{ inputs.platform }}-${{ inputs.build_type }}
+
+      - name: Create Release
+        if: steps.sign.outputs.release_ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK_FILE=$(find "src/out/${{ inputs.platform }}_${{ inputs.build_type }}" -name "*.apk" | head -n 1)
+          ASSET="Cobalt-${{ env.COBALT_VERSION }}-${{ inputs.platform }}-${{ inputs.build_type }}.apk"
+          cp "$APK_FILE" "./$ASSET"
+          TAG="${{ env.COBALT_VERSION }}-${{ inputs.build_type }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "./$ASSET" --clobber
+          else
+            gh release create "$TAG" "./$ASSET" --title "Cobalt ${{ env.COBALT_VERSION }} (${{ inputs.build_type }})" --notes "Automated release"
+          fi
