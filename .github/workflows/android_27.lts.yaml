@@ -92,6 +92,15 @@ jobs:
       # DENGE: Swap (Sanal RAM) ekleme
       - name: Setup Swap Space (12GB)
         run: |
+          set -euo pipefail
+          if swapon --show --noheadings 2>/dev/null | grep -q .; then
+            echo "====> Swap already active:"
+            swapon --show || true
+            free -h
+            exit 0
+          fi
+          swapoff /swapfile 2>/dev/null || true
+          rm -f /swapfile
           fallocate -l 12G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=12288
           chmod 600 /swapfile
           mkswap /swapfile
