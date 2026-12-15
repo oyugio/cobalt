@@ -230,7 +230,7 @@ jobs:
           ]
           target_os = ['android']
           GCLIENT_EOF
-          retry 3 10 gclient sync --no-history
+          retry 3 10 gclient sync --no-history --jobs=8
 
       - name: Apply Fork Overlay (optional)
         env:
@@ -375,8 +375,13 @@ jobs:
           export PATH=$PWD/depot_tools:$PATH
           cd src
           OUT_DIR="out/${{ inputs.platform }}_${{ inputs.build_type }}"
-          export CCACHE_DIR=~/.cache/ccache CCACHE_MAXSIZE=4G CCACHE_COMPRESS=true
-          ccache -M 4G && ccache -z
+          export CCACHE_DIR=~/.cache/ccache
+          export CCACHE_MAXSIZE=6G
+          export CCACHE_COMPRESS=true
+          export CCACHE_SLOPPINESS=time_macros,include_file_mtime
+          export NINJA_STATUS="[%f/%t %p%% %es] "
+          ccache -M 6G
+          ccache -z || true
 
           python3 cobalt/build/gn.py -p ${{ inputs.platform }} -c ${{ inputs.build_type }} --no-rbe --no-check
 
@@ -385,6 +390,14 @@ jobs:
               sed -i -E 's/^symbol_level[[:space:]]*=.*/symbol_level = 0/' ${OUT_DIR}/args.gn
             else
               echo 'symbol_level = 0' >> ${OUT_DIR}/args.gn
+            fi
+            # fast-build extras: reduce debug overhead while keeping runtime features
+            grep -qE '^is_component_build' ${OUT_DIR}/args.gn || echo 'is_component_build = false' >> ${OUT_DIR}/args.gn
+            # ThinLTO'yu kapat: link süresi ve RAM zirvesini ciddi düşürür
+            if grep -qE '^use_thin_lto' ${OUT_DIR}/args.gn; then
+              sed -i -E 's/^use_thin_lto[[:space:]]*=.*/use_thin_lto = false/' ${OUT_DIR}/args.gn
+            else
+              echo 'use_thin_lto = false' >> ${OUT_DIR}/args.gn
             fi
           fi
 
@@ -398,12 +411,19 @@ jobs:
           retry 3 5 gn gen ${OUT_DIR}
 
           NPROC=$(nproc)
-          JOBS=$(( NPROC > 3 ? 3 : NPROC ))
-          echo "====> Compiling with -j${JOBS} of ${NPROC} (fast_build=${{ inputs.fast_build }}, lean_build=${{ inputs.lean_build }})..."
+          MEM_GB=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 7)
+          if [ "${{ inputs.fast_build }}" = "true" ] && [ "$MEM_GB" -ge 7 ]; then
+            JOBS=$(( NPROC > 4 ? 4 : NPROC ))
+          else
+            JOBS=$(( NPROC > 3 ? 3 : NPROC ))
+          fi
+          echo "====> Compiling with -j${JOBS} of ${NPROC} (mem=${MEM_GB}GB, fast_build=${{ inputs.fast_build }}, lean_build=${{ inputs.lean_build }})..."
           set +e
           timeout 5.25h ninja -C ${OUT_DIR} -j ${JOBS} cobalt_apk 2>&1 | tee -a "${OUT_DIR}/ninja.log"
           NINJA_EXIT=${PIPESTATUS[0]}
           set -e
+          echo "====> ccache stats:"
+          ccache -s || true
 
           if [ ${NINJA_EXIT} -eq 0 ]; then
             echo "====> Build completed successfully!"
@@ -455,7 +475,7 @@ jobs:
           path: src/out/${{ inputs.platform }}_${{ inputs.build_type }}/**/*.apk
 
       - name: Save Build Cache
-        if: steps.build.outputs.ok == 'true' && steps.cache-restore.outputs.cache-hit != 'true'
+        if: always() && steps.cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
