@@ -232,7 +232,8 @@ jobs:
           target_os = ['android']
           GCLIENT_EOF
           retry 3 10 gclient sync --no-history --jobs=8
-
+      - name: Normalize Source mtimes for Incremental Build
+        run: find src -path src/out -prune -o -type f -exec touch -t 202601010000 {} +\n
       - name: Apply Fork Overlay (optional)
         env:
           FORK_REF: ${{ inputs.source_ref }}
@@ -369,7 +370,8 @@ jobs:
           PY
 
       - name: Generate GN Build Files & Compile Cobalt APK
-        id: build
+      - name: Restore Cached Out Dir Into src/out
+        run: |\n        CACHED="out-cache/${{ inputs.platform }}_${{ inputs.build_type }}"\n        TARGET="src/out/${{ inputs.platform }}_${{ inputs.build_type }}"\n        if [ -d "$CACHED" ]; then\n          mkdir -p "$(dirname "$TARGET")"\n          cp -a "$CACHED" "$TARGET"\n          echo "Restored out-cache"\n        else\n          echo "No out-cache"\n        fi\n        id: build
         run: |
           set -euo pipefail
           echo "BUILD_OK=false" >> "$GITHUB_ENV"
@@ -377,7 +379,7 @@ jobs:
           cd src
           OUT_DIR="out/${{ inputs.platform }}_${{ inputs.build_type }}"
           export CCACHE_DIR=~/.cache/ccache
-          export CCACHE_MAXSIZE=6G
+          export CCACHE_MAXSIZE=3G
           export CCACHE_COMPRESS=true
           export CCACHE_SLOPPINESS=time_macros,include_file_mtime
           export NINJA_STATUS="[%f/%t %p%% %es] "
@@ -420,7 +422,7 @@ jobs:
           fi
           echo "====> Compiling with -j${JOBS} of ${NPROC} (mem=${MEM_GB}GB, fast_build=${{ inputs.fast_build }}, lean_build=${{ inputs.lean_build }})..."
           set +e
-          timeout 5.25h ninja -C ${OUT_DIR} -j ${JOBS} cobalt_apk 2>&1 | tee -a "${OUT_DIR}/ninja.log"
+          timeout 4.5h ninja -C ${OUT_DIR} -j ${JOBS} cobalt_apk 2>&1 | tee -a "${OUT_DIR}/ninja.log"
           NINJA_EXIT=${PIPESTATUS[0]}
           set -e
           echo "====> ccache stats:"
@@ -477,12 +479,13 @@ jobs:
 
       - name: Save Build Cache
         if: always() && steps.cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
             ~/.cache/ccache
             depot_tools
-            src/out/${{ inputs.platform }}_${{ inputs.build_type }}
+            out-cache/${{ inputs.platform }}_${{ inputs.build_type }}
           key: build-cobalt-27lts30-${{ inputs.platform }}-${{ inputs.build_type }}-${{ github.run_id }}
 
       - name: Create Release
