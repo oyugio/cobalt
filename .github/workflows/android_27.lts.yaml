@@ -26,7 +26,7 @@ on:
         default: true
         type: boolean
       run_iteration:
-        description: 'Iteration count'
+        description: 'Iteration count (auto-resumes on safety timeout, max 5)'
         required: false
         default: '1'
       lean_build:
@@ -463,14 +463,16 @@ jobs:
           mkdir -p "${OUT_DIR}"
 
           export CCACHE_DIR="$HOME/.cache/ccache"
-          export CCACHE_MAXSIZE="5G"
+          export CCACHE_MAXSIZE="15G"
           export CCACHE_COMPRESS="true"
-          export CCACHE_COMPRESSLEVEL="3"
+          export CCACHE_COMPRESSLEVEL="6"
+          export CCACHE_COMPILERCHECK="content"
+          export CCACHE_CPP2="yes"
           export CCACHE_BASEDIR="$PWD"
           export CCACHE_NOHASHDIR="true"
-          export CCACHE_SLOPPINESS="time_macros,include_file_mtime,include_file_ctime"
+          export CCACHE_SLOPPINESS="time_macros,include_file_mtime,include_file_ctime,file_macro"
           export NINJA_STATUS="[%f/%t %p%% %es] "
-          ccache -M 5G
+          ccache -M 15G
           ccache -z || true
 
           python3 - "${OUT_DIR}" "${{ inputs.platform }}" "${{ inputs.build_type }}" "${{ inputs.fast_build }}" "${{ inputs.lean_build }}" <<'PY'
@@ -556,11 +558,18 @@ jobs:
             fi
           fi
 
-          echo "====> Compiling with -j${JOBS} of ${NPROC} (mem=${MEM_GB}GB, fast_build=${{ inputs.fast_build }}, lean_build=${{ inputs.lean_build }})..."
+          TIMEOUT_MINUTES="${{ inputs.timeout_minutes }}"
+          NINJA_TIMEOUT_M=$(( TIMEOUT_MINUTES - 45 ))
+          if [ "${NINJA_TIMEOUT_M}" -lt 30 ]; then
+            NINJA_TIMEOUT_M=30
+          fi
+
+          echo "====> Compiling with -j${JOBS} of ${NPROC} (mem=${MEM_GB}GB, timeout=${NINJA_TIMEOUT_M}m, fast_build=${{ inputs.fast_build }}, lean_build=${{ inputs.lean_build }})..."
           set +e
-          timeout 4.5h ninja -C "${OUT_DIR}" -j "${JOBS}" cobalt_apk 2>&1 | tee -a "${OUT_DIR}/ninja.log"
+          timeout "${NINJA_TIMEOUT_M}m" ninja -C "${OUT_DIR}" -j "${JOBS}" cobalt_apk 2>&1 | tee -a "${OUT_DIR}/ninja.log"
           NINJA_EXIT=${PIPESTATUS[0]}
           set -e
+          echo "NINJA_EXIT_CODE=${NINJA_EXIT}" >> "$GITHUB_ENV"
           echo "====> ccache stats:"
           ccache -s || true
 
@@ -569,9 +578,8 @@ jobs:
             echo "BUILD_OK=true" >> "$GITHUB_ENV"
             echo "ok=true" >> "$GITHUB_OUTPUT"
           elif [ "${NINJA_EXIT}" -eq 124 ]; then
-            echo "::error::Timeout reached"
+            echo "::warning::Safety timeout (${NINJA_TIMEOUT_M}m) reached; caches will be saved for auto-resume."
             echo "ok=false" >> "$GITHUB_OUTPUT"
-            exit 124
           else
             echo "::error::Build failed (exit ${NINJA_EXIT})"
             echo "ok=false" >> "$GITHUB_OUTPUT"
@@ -676,3 +684,52 @@ jobs:
         with:
           path: ~/.cache/ccache
           key: cobalt-27lts30-ccache-${{ inputs.platform }}-${{ inputs.build_type }}-${{ github.run_id }}
+
+      - name: Auto-Resume Workflow if Timed Out
+        if: always() && steps.build.outcome != 'skipped' && env.BUILD_OK != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORK_REF: ${{ inputs.source_ref }}
+          RUNNER_LABEL: ${{ inputs.runner_label }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        run: |
+          set -euo pipefail
+          END_TIME=$(date +%s)
+          DURATION=$((END_TIME - START_TIME))
+          echo "Total elapsed time: ${DURATION}s (NINJA_EXIT_CODE=${NINJA_EXIT_CODE:-unset})"
+
+          if [ "${NINJA_EXIT_CODE:-}" != "124" ]; then
+            echo "Build did not stop due to safety timeout; halting without auto-resume."
+            exit 0
+          fi
+
+          ITERATION="${{ inputs.run_iteration || '1' }}"
+          NEXT_ITERATION=$((ITERATION + 1))
+          echo "Current iteration: ${ITERATION}, Next iteration: ${NEXT_ITERATION}"
+
+          if [ "${ITERATION}" -ge 5 ]; then
+            echo "::error::Maximum auto-resume limit (5 iterations) reached. Halting to prevent infinite loop."
+            exit 1
+          fi
+
+          echo "====> Safety timeout reached before completion. Dispatching iteration ${NEXT_ITERATION} with saved caches..."
+          GH_ARGS=(
+            workflow run android_27.lts.yaml
+            --repo "${{ github.repository }}"
+            --ref "${{ github.ref_name }}"
+            -f "platform=${{ inputs.platform }}"
+            -f "build_type=${{ inputs.build_type }}"
+            -f "fast_build=${{ inputs.fast_build }}"
+            -f "lean_build=${{ inputs.lean_build }}"
+            -f "run_iteration=${NEXT_ITERATION}"
+          )
+          if [ -n "${RUNNER_LABEL}" ]; then
+            GH_ARGS+=(-f "runner_label=${RUNNER_LABEL}")
+          fi
+          if [ -n "${TIMEOUT_MINUTES}" ]; then
+            GH_ARGS+=(-f "timeout_minutes=${TIMEOUT_MINUTES}")
+          fi
+          if [ -n "${FORK_REF}" ]; then
+            GH_ARGS+=(-f "source_ref=${FORK_REF}")
+          fi
+          retry 3 5 gh "${GH_ARGS[@]}"
