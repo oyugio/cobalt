@@ -376,6 +376,28 @@ jobs:
                 write_if_changed(root / d / "ic_app.png", buf.getvalue())
           PY
 
+      - name: Patch Application Label (TizenTube)
+        run: |
+          set -euo pipefail
+          cd src
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("cobalt/shell/android/shell_apk/AndroidManifest.xml.jinja2")
+          if not path.is_file():
+            print("Manifest template not found; leaving application label unchanged")
+            raise SystemExit(0)
+          text = path.read_text(encoding="utf-8")
+          old = "{% block application_label %}Cobalt Shell{% endblock %}"
+          new = "{% block application_label %}TizenTube{% endblock %}"
+          if new in text:
+            print("Application label already TizenTube")
+          elif old in text:
+            path.write_text(text.replace(old, new, 1), encoding="utf-8")
+            print("Patched application label: Cobalt Shell -> TizenTube (package unchanged)")
+          else:
+            print("::warning::application_label anchor not found; leaving application label unchanged")
+          PY
+
       - name: Patch Cobalt Shell Resource List
         run: |
           set -euo pipefail
