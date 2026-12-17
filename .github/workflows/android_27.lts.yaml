@@ -162,7 +162,7 @@ jobs:
       - name: Restore depot_tools Cache
         id: depot-cache-restore
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: depot_tools
           key: depot-tools-ubuntu22-v1
@@ -170,23 +170,13 @@ jobs:
       - name: Restore ccache
         id: ccache-restore
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
           key: cobalt-27lts30-ccache-${{ inputs.platform }}-${{ inputs.build_type }}-${{ github.run_id }}
           restore-keys: |
             cobalt-27lts30-ccache-${{ inputs.platform }}-${{ inputs.build_type }}-
             cobalt-27lts30-ccache-${{ inputs.platform }}-
-
-      - name: Restore out-cache
-        id: out-cache-restore
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: out-cache/${{ inputs.platform }}_${{ inputs.build_type }}
-          key: cobalt-27lts30-out-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-${{ github.run_id }}
-          restore-keys: |
-            cobalt-27lts30-out-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-
 
       - name: Set up Depot Tools
         run: |
@@ -202,7 +192,7 @@ jobs:
       - name: Save depot_tools Cache
         if: steps.depot-cache-restore.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: depot_tools
           key: depot-tools-ubuntu22-v1
@@ -285,10 +275,12 @@ jobs:
         run: find src \( -path src/out -o -name .git \) -prune -o -type f -exec touch -t 202601010000 {} +
 
       - name: Apply Fork Overlay (optional)
+        id: overlay
         env:
           FORK_REF: ${{ inputs.source_ref }}
         run: |
           set -euo pipefail
+          echo "cache_fp=" >> "$GITHUB_OUTPUT"
           if [ -z "${FORK_REF}" ]; then
             echo "No source_ref provided; building pristine ${COBALT_VERSION} @ ${SOURCE_SHA}."
             exit 0
@@ -298,6 +290,7 @@ jobs:
           git -C src remote remove fork >/dev/null 2>&1 || true
           git -C src remote add fork "${FORK_REPO}"
           retry 3 10 git -C src fetch --depth=1 fork "${FORK_REF}"
+          OVERLAY_SHA="$(git -C src rev-parse FETCH_HEAD)"
 
           if ! BASE="$(git -C src merge-base "${SOURCE_SHA}" FETCH_HEAD 2>/dev/null)"; then
             echo "::warning::Could not verify ancestry between ${COBALT_VERSION} and ${FORK_REF} (shallow clone); relying on clean patch application and a successful build"
@@ -313,13 +306,14 @@ jobs:
             exit 0
           fi
 
-          if ! git -C src apply --binary "${PATCH}"; then
+          if ! git -C src apply --binary --index "${PATCH}"; then
             echo "::error::Overlay patch did not apply cleanly; see ${PATCH}"
             exit 1
           fi
           git -C src -c user.name="cobalt-build" -c user.email="build@localhost" \
-            commit -am "Apply fork overlay from ${FORK_REF}"
+            commit -m "Apply fork overlay from ${FORK_REF}"
           echo "Applied overlay: $(git -C src rev-parse --short HEAD) from ${FORK_REF}"
+          echo "cache_fp=src-${OVERLAY_SHA}-" >> "$GITHUB_OUTPUT"
 
           DESCRIBE="$(git -C src describe --tags --always)"
           echo "describe after overlay -> ${DESCRIBE}"
@@ -341,7 +335,7 @@ jobs:
               mkdir -p "$(dirname "$asset")"
               URL="${{ github.api_url }}/repos/${{ github.repository }}/contents/$asset?ref=${{ github.sha }}"
               TMP="$(mktemp)"
-              if curl -fsSL --retry 3 -H 'Accept: application/vnd.github.raw' -H "Authorization: Bearer ${{ github.token }}" "$URL" -o "$TMP"; then
+              if curl -fsSL --retry 3 -H 'Accept: application/vnd.github.raw' -H "Authorization: Bearer ${{ github.token }}" "$URL" -o "$TMP" 2>/dev/null; then
                 if [ ! -f "$asset" ] || ! cmp -s "$TMP" "$asset"; then
                   mv "$TMP" "$asset"
                 else
@@ -349,6 +343,7 @@ jobs:
                 fi
               else
                 rm -f "$TMP"
+                echo "Optional branding asset not present in repository: ${asset}"
               fi
             ) &
           done
@@ -437,6 +432,17 @@ jobs:
                 snippet = f'\n  if (!getElementById(AtomicString("tizentube-userscript"))) {{ Element* script_el = CreateRawElement(html_names::kScriptTag); script_el->setAttribute(html_names::kIdAttr, AtomicString("tizentube-userscript")); script_el->setAttribute(html_names::kAsyncAttr, AtomicString("true")); script_el->setAttribute(html_names::kSrcAttr, AtomicString("{url}")); if (head()) {{ head()->AppendChild(script_el); }} }}\n'
                 path.write_text(text[:bp+1] + snippet + text[bp+1:], encoding="utf-8"); break
           PY
+
+      - name: Restore out-cache
+        id: out-cache-restore
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: out-cache/${{ inputs.platform }}_${{ inputs.build_type }}
+          key: cobalt-27lts30-out-${{ steps.overlay.outputs.cache_fp }}${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-${{ github.run_id }}
+          restore-keys: |
+            cobalt-27lts30-out-${{ steps.overlay.outputs.cache_fp }}${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-
+            cobalt-27lts30-out-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-
 
       - name: Restore Cached Out Dir Into src/out (Zero-Copy Move)
         run: |
@@ -633,7 +639,7 @@ jobs:
 
       - name: Upload Artifact
         if: steps.build.outputs.ok == 'true' && (steps.sign.outputs.signed_ok == 'true' || steps.sign.outputs.unsigned_ok == 'true')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cobalt-${{ env.COBALT_VERSION }}-${{ inputs.platform }}-${{ inputs.build_type }}-apk${{ steps.sign.outputs.signed_ok == 'true' && '' || '-unsigned' }}
           path: ${{ steps.sign.outputs.apk_path }}
@@ -672,15 +678,15 @@ jobs:
       - name: Save out-cache
         if: always() && steps.build.outcome != 'skipped'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: out-cache/${{ inputs.platform }}_${{ inputs.build_type }}
-          key: cobalt-27lts30-out-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-${{ github.run_id }}
+          key: cobalt-27lts30-out-${{ steps.overlay.outputs.cache_fp }}${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-${{ github.run_id }}
 
       - name: Save ccache
         if: always() && steps.build.outcome != 'skipped'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.cache/ccache
           key: cobalt-27lts30-ccache-${{ inputs.platform }}-${{ inputs.build_type }}-${{ github.run_id }}
