@@ -1,0 +1,612 @@
+name: Build Cobalt APK (27.lts.30)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target Architecture'
+        required: true
+        default: 'android-arm'
+        type: choice
+        options:
+          - android-arm
+          - android-arm64
+      build_type:
+        description: 'Build Type'
+        required: true
+        default: 'qa'
+        type: choice
+        options:
+          - qa
+          - gold
+          - devel
+      fast_build:
+        description: 'Fast Build: symbol_level=0 + no LTO/warnings/static-analysis; keeps all runtime features'
+        required: true
+        default: true
+        type: boolean
+      run_iteration:
+        description: 'Iteration count (auto-resumes on safety timeout, max 5)'
+        required: false
+        default: '1'
+        type: string
+      lean_build:
+        description: 'Lean build: disable V8 WebAssembly and non-essential runtime features'
+        required: false
+        default: false
+        type: boolean
+      optimize_for_size:
+        description: 'Size build: optimize for smaller APK (-Oz, strip debug info, no unwind tables)'
+        required: false
+        default: false
+        type: boolean
+      runner_label:
+        description: 'Runner label'
+        required: false
+        default: 'ubuntu-22.04'
+        type: string
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        default: 360
+        type: number
+      source_ref:
+        description: 'Fork branch or commit SHA overlaid on top of 27.lts.30 (empty = pristine upstream)'
+        required: false
+        default: ''
+        type: string
+
+env:
+  COBALT_VERSION: '27.lts.30'
+  # Bump CACHE_SCHEMA whenever deterministic branding/source patches change.
+  CACHE_SCHEMA: 'v2'
+  UPSTREAM_REPO: 'https://github.com/youtube/cobalt.git'
+  DEPOT_TOOLS_UPDATE: '0'
+  DEPOT_TOOLS_BOOTSTRAP_PYTHON3: '0'
+  DEPOT_TOOLS_REPORT_BUILD: '0'
+  DEPOT_TOOLS_COLLECT_METRICS: '0'
+  DEPOT_TOOLS_METRICS: '0'
+  CCACHE_DIR: '${{ github.workspace }}/.ccache'
+  CCACHE_MAXSIZE: '4G'
+  CCACHE_COMPRESS: 'true'
+  CCACHE_COMPRESSLEVEL: '1'
+  CCACHE_COMPILERCHECK: 'content'
+  CCACHE_BASEDIR: '${{ github.workspace }}/src'
+  CCACHE_NOHASHDIR: 'true'
+  CCACHE_SLOPPINESS: 'time_macros,include_file_mtime,include_file_ctime,file_macro'
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  build:
+    name: Build 27.lts.30 - ${{ inputs.platform }} (${{ inputs.build_type }}) [Iter ${{ inputs.run_iteration || '1' }}]
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    env:
+      RUN_ITER: ${{ inputs.run_iteration || '1' }}
+    defaults:
+      run:
+        shell: bash
+    concurrency:
+      group: cobalt-27.lts.30-${{ inputs.platform }}-${{ inputs.build_type }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Record Start Time
+        run: echo "START_TIME=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout Cobalt Helper Source
+        uses: actions/checkout@v4
+        with:
+          path: .helper-repo
+          sparse-checkout: tools/cobalt-build-helper
+          sparse-checkout-cone-mode: true
+
+      - name: Restore Helper Binary Cache
+        id: helper-cache-restore
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: .helper-bin
+          key: cobalt-helper-bin-${{ runner.os }}-${{ hashFiles('.helper-repo/tools/cobalt-build-helper/Cargo.toml', '.helper-repo/tools/cobalt-build-helper/src/**') }}
+
+      - name: Free Disk Space (Host Runner)
+        run: |
+          echo "Before cleanup:"
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" \
+            /usr/local/lib/android \
+            /usr/share/swift \
+            /usr/local/.ghcup
+          sudo apt-get clean || true
+          echo "After cleanup:"
+          df -h /
+
+      - name: Setup Swap Space (Conditional)
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
+          TOTAL_MEM_MB=$(free -m | awk '/^Mem:/{m=$2} /^Swap:/{s=$2} END{print m+s}')
+          if [ "$TOTAL_MEM_MB" -ge 20480 ]; then
+            echo "====> Sufficient memory (${TOTAL_MEM_MB} MB), skipping swap creation."
+            free -h
+            exit 0
+          fi
+          SWAP_SIZE="12G"
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l "$SWAP_SIZE" /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=12288 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          echo "====> Swap space activated (${SWAP_SIZE}):"
+          free -h
+
+      - name: Install System Dependencies, 32-bit Arch & ccache
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          apt_retry() {
+            local attempts="${1:?attempts}" delay="${2:?delay}" rc=0
+            shift 2
+            for i in $(seq 1 "$attempts"); do
+              "$@" && return 0
+              rc=$?
+              if [ "$i" -eq "$attempts" ]; then return "$rc"; fi
+              echo "retry ${i}/${attempts} failed (rc=${rc}); sleeping ${delay}s..." >&2
+              sleep "$delay"
+            done
+          }
+
+          export DEBIAN_FRONTEND=noninteractive
+          EXTRA_PKGS=()
+          if [ "$PLATFORM" = "android-arm" ]; then
+            sudo dpkg --add-architecture i386
+            EXTRA_PKGS+=(gcc-multilib g++-multilib libc6:i386 libstdc++6:i386 libgcc-s1:i386)
+          fi
+
+          apt_retry 3 5 sudo apt-get update -qq
+          apt_retry 3 5 sudo apt-get install -qq -y --no-install-recommends \
+            ca-certificates curl git gnupg python3 python3-setuptools python-is-python3 \
+            unzip zip wget xz-utils zstd pkg-config build-essential \
+            gperf bison flex \
+            ninja-build openjdk-17-jdk-headless ccache \
+            "${EXTRA_PKGS[@]}"
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+          if ! command -v gh >/dev/null 2>&1; then
+            curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+              https://github.com/cli/cli/releases/download/v2.63.0/gh_2.63.0_linux_amd64.tar.gz \
+              | sudo tar -xz -C /usr/local --strip-components=1
+          fi
+
+          mkdir -p "$CCACHE_DIR"
+
+      - name: Install & Build Cobalt Build Helper (Rust)
+        run: |
+          set -euo pipefail
+          mkdir -p .helper-bin
+          if [ ! -x ".helper-bin/cobalt-build-helper" ]; then
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+              export PATH="$HOME/.cargo/bin:$PATH"
+            fi
+            cargo build --release --manifest-path .helper-repo/tools/cobalt-build-helper/Cargo.toml
+            cp .helper-repo/tools/cobalt-build-helper/target/release/cobalt-build-helper .helper-bin/cobalt-build-helper
+          else
+            echo "====> Reusing cached cobalt-build-helper binary"
+          fi
+          sudo install -m 0755 .helper-bin/cobalt-build-helper /usr/local/bin/cobalt-build-helper
+          sudo ln -sf /usr/local/bin/cobalt-build-helper /usr/local/bin/retry
+
+      - name: Save Helper Binary Cache
+        if: steps.helper-cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: .helper-bin
+          key: cobalt-helper-bin-${{ runner.os }}-${{ hashFiles('.helper-repo/tools/cobalt-build-helper/Cargo.toml', '.helper-repo/tools/cobalt-build-helper/src/**') }}
+
+      - name: Configure Git
+        run: |
+          git config --global --add safe.directory "*"
+          git config --global core.fsync none
+          git config --global core.preloadIndex true
+          git config --global core.untrackedCache true
+          git config --global gc.auto 0
+          git config --global protocol.version 2
+          git config --global fetch.parallel "$(nproc)"
+          git config --global pack.threads "$(nproc)"
+          git config --global advice.detachedHead false
+
+      - name: Restore depot_tools Cache
+        id: depot-cache-restore
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: depot_tools
+          key: depot-tools-ubuntu22-v1
+
+      # Save key includes -iter<N> because GitHub Actions caches are write-once;
+      # restore-keys omit -iter<N> (trailing '-') so auto-resume restores the newest cache.
+      - name: Restore ccache
+        id: ccache-restore
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: cobalt-27lts30-ccache-${{ env.CACHE_SCHEMA }}-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-size${{ inputs.optimize_for_size }}-iter${{ env.RUN_ITER }}
+          restore-keys: |
+            cobalt-27lts30-ccache-${{ env.CACHE_SCHEMA }}-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-size${{ inputs.optimize_for_size }}-
+            cobalt-27lts30-ccache-${{ env.CACHE_SCHEMA }}-${{ inputs.platform }}-${{ inputs.build_type }}-
+            cobalt-27lts30-ccache-${{ env.CACHE_SCHEMA }}-${{ inputs.platform }}-
+
+      - name: Set up Depot Tools
+        run: |
+          set -euo pipefail
+          if [ ! -d "$PWD/depot_tools/.git" ]; then
+            rm -rf "$PWD/depot_tools"
+            retry 3 5 git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          else
+            echo "====> Reusing cached depot_tools"
+          fi
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Save depot_tools Cache
+        if: steps.depot-cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: depot_tools
+          key: depot-tools-ubuntu22-v1
+
+      - name: Clone and Pin Upstream Source
+        run: |
+          set -euo pipefail
+          TAG="${COBALT_VERSION}"
+          SHA="$(git ls-remote --tags "${UPSTREAM_REPO}" "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n1)"
+          if [ -z "${SHA}" ]; then
+            SHA="$(git ls-remote --tags "${UPSTREAM_REPO}" "refs/tags/${TAG}" | awk '{print $1}' | head -n1)"
+          fi
+          if [ -z "${SHA}" ]; then
+            echo "::error::Tag ${TAG} not found in ${UPSTREAM_REPO}"
+            exit 1
+          fi
+          echo "SOURCE_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "Pinned ${TAG} -> ${SHA}"
+
+          rm -rf src
+          retry 3 10 git clone --depth=1 --single-branch --branch "${TAG}" "${UPSTREAM_REPO}" src
+
+          ACTUAL="$(git -C src rev-parse HEAD)"
+          if [ "${ACTUAL}" != "${SHA}" ]; then
+            echo "::error::Checked out ${ACTUAL} but ${TAG} resolves to ${SHA}"
+            exit 1
+          fi
+
+          BRANCH="$(git -C src rev-parse --abbrev-ref HEAD)"
+          DESCRIBE="$(git -C src describe --tags --always 2>/dev/null || git -C src tag --points-at HEAD | head -n1)"
+          if [ "${BRANCH}" != "HEAD" ]; then
+            echo "::error::Expected detached HEAD at ${TAG}, got branch '${BRANCH}'"
+            exit 1
+          fi
+          case "${DESCRIBE}" in
+            "${TAG}"|"${TAG}-"*) ;;
+            *) echo "::error::Source is not at ${TAG} (describe=${DESCRIBE})"; exit 1 ;;
+          esac
+          echo "Source verified: ${TAG} @ ${ACTUAL} (detached HEAD)"
+
+      - name: Sync Dependencies
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          if [ "$PLATFORM" = "android-arm64" ]; then
+            TARGET_CPUS="['x64', 'arm64']"
+          else
+            # Keep x64 for host build tools (protoc, flatc, snapshot generators)
+            TARGET_CPUS="['x64', 'arm']"
+          fi
+          cat <<GCLIENT_EOF > .gclient
+          solutions = [
+            {
+              "name": "src",
+              "url": "${UPSTREAM_REPO}",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {
+                "checkout_configuration": "small",
+                "checkout_openxr": False,
+                "checkout_js_coverage_modules": False,
+                "skip_wpr_archives_download": True,
+              },
+            },
+          ]
+          target_os = ['android']
+          target_cpu = ${TARGET_CPUS}
+          GCLIENT_EOF
+
+          JOBS="$(nproc)"
+          [ "$JOBS" -lt 4 ] && JOBS=4
+          [ "$JOBS" -gt 8 ] && JOBS=8
+          retry 3 10 gclient sync --no-history --jobs="$JOBS"
+
+      - name: Normalize Source mtimes for Incremental Build
+        run: cobalt-build-helper normalize-mtimes src
+
+      - name: Apply Fork Overlay (optional)
+        id: overlay
+        env:
+          FORK_REF: ${{ inputs.source_ref }}
+          REPO_URL: 'https://github.com/${{ github.repository }}.git'
+        run: |
+          set -euo pipefail
+          echo "cache_fp=" >> "$GITHUB_OUTPUT"
+          if [ -z "${FORK_REF}" ]; then
+            echo "No source_ref provided; building pristine ${COBALT_VERSION} @ ${SOURCE_SHA}."
+            exit 0
+          fi
+
+          git -C src remote remove fork >/dev/null 2>&1 || true
+          git -C src remote add fork "${REPO_URL}"
+          retry 3 10 git -C src fetch --depth=1 fork "${FORK_REF}"
+          OVERLAY_SHA="$(git -C src rev-parse FETCH_HEAD)"
+
+          if ! BASE="$(git -C src merge-base "${SOURCE_SHA}" FETCH_HEAD 2>/dev/null)"; then
+            echo "::warning::Could not verify ancestry between ${COBALT_VERSION} and ${FORK_REF} (shallow clone); relying on clean patch application and a successful build"
+          elif [ "${BASE}" != "${SOURCE_SHA}" ]; then
+            echo "::error::${SOURCE_SHA} is not an ancestor of ${FORK_REF}"
+            exit 1
+          fi
+
+          PATCH="${GITHUB_WORKSPACE}/fork-overlay.patch"
+          git -C src diff --binary "${SOURCE_SHA}" FETCH_HEAD > "${PATCH}"
+          if [ ! -s "${PATCH}" ]; then
+            echo "Fork ref ${FORK_REF} matches ${COBALT_VERSION}; nothing to apply."
+            exit 0
+          fi
+
+          if ! git -C src apply --binary --index "${PATCH}"; then
+            echo "::error::Overlay patch did not apply cleanly; see ${PATCH}"
+            exit 1
+          fi
+          git -C src -c user.name="cobalt-build" -c user.email="build@localhost" \
+            commit -m "Apply fork overlay from ${FORK_REF}"
+          echo "Applied overlay: $(git -C src rev-parse --short HEAD) from ${FORK_REF}"
+          echo "cache_fp=src-${OVERLAY_SHA}-" >> "$GITHUB_OUTPUT"
+
+          DESCRIBE="$(git -C src describe --tags --always)"
+          echo "describe after overlay -> ${DESCRIBE}"
+          case "${DESCRIBE}" in
+            "${COBALT_VERSION}"|"${COBALT_VERSION}-"*) ;;
+            *) echo "::error::Overlay no longer descends from ${COBALT_VERSION} (describe=${DESCRIBE})"; exit 1 ;;
+          esac
+
+      - name: Restore TizenTube Branding Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.sha }}
+        run: cobalt-build-helper branding --src-dir src
+
+      - name: Patch Application Label, Resources, CSP & Userscript
+        run: cobalt-build-helper patch --src-dir src
+
+      # Save key includes -iter<N> because GitHub Actions caches are write-once;
+      # restore-keys omit -iter<N> (trailing '-') so auto-resume restores the newest cache.
+      # cache_fp is "" when pristine or "src-<sha>-" (trailing '-') when overlay is applied.
+      - name: Restore out-cache
+        id: out-cache-restore
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: out-cache/${{ inputs.platform }}_${{ inputs.build_type }}
+          key: cobalt-27lts30-out-${{ env.CACHE_SCHEMA }}-${{ steps.overlay.outputs.cache_fp }}${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-size${{ inputs.optimize_for_size }}-iter${{ env.RUN_ITER }}
+          restore-keys: |
+            cobalt-27lts30-out-${{ env.CACHE_SCHEMA }}-${{ steps.overlay.outputs.cache_fp }}${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-size${{ inputs.optimize_for_size }}-
+            cobalt-27lts30-out-${{ env.CACHE_SCHEMA }}-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-size${{ inputs.optimize_for_size }}-
+
+      - name: Restore Cached Out Dir Into src/out (Zero-Copy Move)
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+          CACHED="out-cache/${PLATFORM}_${BUILD_TYPE}"
+          TARGET="src/out/${PLATFORM}_${BUILD_TYPE}"
+          if [ -d "$CACHED" ]; then
+            rm -rf "$TARGET"
+            mkdir -p "$(dirname "$TARGET")"
+            mv "$CACHED" "$TARGET"
+            echo "Restored out-cache via mv"
+          else
+            echo "No out-cache"
+          fi
+
+      - name: Generate GN Build Files & Compile Cobalt APK
+        id: build
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          FAST_BUILD: ${{ inputs.fast_build }}
+          LEAN_BUILD: ${{ inputs.lean_build }}
+          OPTIMIZE_FOR_SIZE: ${{ inputs.optimize_for_size }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        run: |
+          set -euo pipefail
+          echo "BUILD_OK=false" >> "$GITHUB_ENV"
+          export PATH="$PWD/depot_tools:$PATH"
+          cd src
+          OUT_DIR="out/${PLATFORM}_${BUILD_TYPE}"
+          mkdir -p "${OUT_DIR}"
+
+          MEM_GB=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 7)
+          export NINJA_STATUS="[%f/%t %p%% %es] "
+          ccache -M "${CCACHE_MAXSIZE}"
+          ccache -z || true
+
+          cobalt-build-helper gn-args \
+            "${OUT_DIR}" "${PLATFORM}" "${BUILD_TYPE}" "${FAST_BUILD}" "${LEAN_BUILD}" "${OPTIMIZE_FOR_SIZE}" "${MEM_GB}"
+
+          if [ -f "${OUT_DIR}/.needs_gn_gen" ] || [ ! -f "${OUT_DIR}/build.ninja" ]; then
+            rm -f "${OUT_DIR}/.needs_gn_gen"
+            retry 3 5 gn gen "${OUT_DIR}"
+          else
+            echo "====> Reusing existing build.ninja (args.gn unchanged)"
+          fi
+
+          NPROC=$(nproc)
+          eval "$(cobalt-build-helper build-plan "${MEM_GB}" "${NPROC}" "${FAST_BUILD}" "${TIMEOUT_MINUTES}")"
+
+          echo "====> Compiling with -j${JOBS} of ${NPROC} (mem=${MEM_GB}GB, timeout=${NINJA_TIMEOUT_M}m, fast_build=${FAST_BUILD}, lean_build=${LEAN_BUILD}, optimize_for_size=${OPTIMIZE_FOR_SIZE})..."
+          set +e
+          timeout --signal=INT --kill-after=60 "${NINJA_TIMEOUT_M}m" \
+            ninja -C "${OUT_DIR}" -j "${JOBS}" cobalt_apk 2>&1 | tee -a "${OUT_DIR}/ninja.log"
+          NINJA_EXIT=${PIPESTATUS[0]}
+          set -e
+          echo "NINJA_EXIT_CODE=${NINJA_EXIT}" >> "$GITHUB_ENV"
+          echo "====> ccache stats:"
+          ccache -s || true
+
+          if [ "${NINJA_EXIT}" -eq 0 ]; then
+            echo "====> Build completed successfully!"
+            echo "BUILD_OK=true" >> "$GITHUB_ENV"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          elif [ "${NINJA_EXIT}" -eq 124 ]; then
+            echo "::warning::Safety timeout (${NINJA_TIMEOUT_M}m) reached; caches will be saved for auto-resume."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Build failed (exit ${NINJA_EXIT})"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit "${NINJA_EXIT}"
+          fi
+
+      - name: Sign or Verify Final APK
+        id: sign
+        if: steps.build.outputs.ok == 'true'
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="src/out/${PLATFORM}_${BUILD_TYPE}"
+          APK_FILE="${OUT_DIR}/apks/Cobalt.apk"
+          if [ ! -f "$APK_FILE" ]; then
+            APK_FILE=$(find "$OUT_DIR" -name "*.apk" | head -n 1)
+          fi
+          if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
+            echo "::error::No APK found in ${OUT_DIR}"
+            exit 1
+          fi
+
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "====> Signing with custom keystore..."
+            mkdir -p ~/.android
+            echo "$KEYSTORE_B64" | base64 -d > ~/.android/custom.keystore
+            BUILD_TOOLS_DIR=$(ls -d src/third_party/android_sdk/public/build-tools/* | sort -V | tail -n 1)
+            java -jar "${BUILD_TOOLS_DIR}/lib/apksigner.jar" sign \
+              --ks ~/.android/custom.keystore \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --ks-pass env:KS_PASS \
+              --key-pass env:KEY_PASS \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --out "${APK_FILE}.signed" \
+              "$APK_FILE"
+            mv "${APK_FILE}.signed" "$APK_FILE"
+            echo "signed_ok=true" >> "$GITHUB_OUTPUT"
+            echo "release_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No keystore provided. Uploading an UNSIGNED artifact; release will be skipped."
+            echo "signed_ok=false" >> "$GITHUB_OUTPUT"
+            echo "unsigned_ok=true" >> "$GITHUB_OUTPUT"
+            echo "release_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "====> Final APK report:"
+          echo "Path: ${APK_FILE}"
+          echo "Size: $(du -h "$APK_FILE" | cut -f1) ($(stat -c%s "$APK_FILE") bytes)"
+          unzip -l "$APK_FILE" | grep -E "lib/.*\.so$" || true
+          echo "apk_path=${APK_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Artifact
+        if: steps.build.outputs.ok == 'true' && (steps.sign.outputs.signed_ok == 'true' || steps.sign.outputs.unsigned_ok == 'true')
+        uses: actions/upload-artifact@v7
+        with:
+          name: cobalt-${{ env.COBALT_VERSION }}-${{ inputs.platform }}-${{ inputs.build_type }}-apk${{ steps.sign.outputs.signed_ok == 'true' && '' || '-unsigned' }}
+          path: ${{ steps.sign.outputs.apk_path }}
+
+      - name: Create Release
+        if: steps.sign.outputs.release_ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_FILE: ${{ steps.sign.outputs.apk_path }}
+          PLATFORM: ${{ inputs.platform }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+          ASSET="Cobalt-${COBALT_VERSION}-${PLATFORM}-${BUILD_TYPE}.apk"
+          cp "$APK_FILE" "./$ASSET"
+          TAG="${COBALT_VERSION}-${BUILD_TYPE}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "./$ASSET" --clobber
+          else
+            gh release create "$TAG" "./$ASSET" --title "Cobalt ${COBALT_VERSION} (${BUILD_TYPE})" --notes "Automated release"
+          fi
+          rm -f "./$ASSET"
+
+      # Save out-cache only on safety timeout (124) so successful builds do not exhaust the 10 GB repo cache quota.
+      - name: Move src/out To out-cache (Zero-Copy)
+        if: always() && steps.build.outcome != 'skipped' && env.NINJA_EXIT_CODE == '124'
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: cobalt-build-helper clean-out-cache "src/out/${PLATFORM}_${BUILD_TYPE}" "out-cache/${PLATFORM}_${BUILD_TYPE}"
+
+      - name: Save out-cache
+        if: always() && steps.build.outcome != 'skipped' && env.NINJA_EXIT_CODE == '124'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: out-cache/${{ inputs.platform }}_${{ inputs.build_type }}
+          key: cobalt-27lts30-out-${{ env.CACHE_SCHEMA }}-${{ steps.overlay.outputs.cache_fp }}${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-size${{ inputs.optimize_for_size }}-iter${{ env.RUN_ITER }}
+
+      - name: Save ccache
+        if: always() && steps.build.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: cobalt-27lts30-ccache-${{ env.CACHE_SCHEMA }}-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-lean${{ inputs.lean_build }}-size${{ inputs.optimize_for_size }}-iter${{ env.RUN_ITER }}
+
+      - name: Auto-Resume Workflow if Timed Out
+        if: always() && steps.build.outcome != 'skipped' && env.BUILD_OK != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORK_REF: ${{ inputs.source_ref }}
+          RUNNER_LABEL: ${{ inputs.runner_label }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          PLATFORM: ${{ inputs.platform }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          FAST_BUILD: ${{ inputs.fast_build }}
+          LEAN_BUILD: ${{ inputs.lean_build }}
+          OPTIMIZE_FOR_SIZE: ${{ inputs.optimize_for_size }}
+          CURRENT_ITER: ${{ inputs.run_iteration }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: cobalt-build-helper auto-resume
