@@ -31,6 +31,24 @@ const DOCUMENT_CANDIDATES: &[&str] = &[
 const USERSCRIPT_URL: &str =
     "https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js";
 
+const DOM_CONTENT_LOADED_TRIGGER_JS: &str = "(function(){ \
+var fired = false; \
+function fire() { \
+if (fired) return; \
+fired = true; \
+try { document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); } catch (e) {} \
+try { window.dispatchEvent(new Event('DOMContentLoaded')); } catch (e) {} \
+} \
+if (document.readyState === 'complete' || document.readyState === 'interactive') { \
+fire(); \
+} else { \
+window.addEventListener('load', fire, { once: true }); \
+setTimeout(fire, 500); \
+setTimeout(fire, 1500); \
+setTimeout(fire, 3000); \
+} \
+})();";
+
 fn read_text(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))
 }
@@ -145,11 +163,13 @@ pub fn patch_userscript_injection(src_dir: &Path) -> Result<(), String> {
                     let bp = pos + rel_brace;
                     let snippet = format!(
                         "\n  if (!getElementById(AtomicString(\"tizentube-userscript\"))) {{ \
+Element* trigger_el = CreateRawElement(html_names::kScriptTag); \
+trigger_el->setTextContent(String(\"{DOM_CONTENT_LOADED_TRIGGER_JS}\")); \
 Element* script_el = CreateRawElement(html_names::kScriptTag); \
 script_el->setAttribute(html_names::kIdAttr, AtomicString(\"tizentube-userscript\")); \
 script_el->setAttribute(html_names::kAsyncAttr, AtomicString(\"true\")); \
 script_el->setAttribute(html_names::kSrcAttr, AtomicString(\"{USERSCRIPT_URL}\")); \
-if (head()) {{ head()->AppendChild(script_el); }} }}\n"
+if (head()) {{ head()->AppendChild(trigger_el); head()->AppendChild(script_el); }} }}\n"
                     );
                     let mut updated = String::with_capacity(text.len() + snippet.len());
                     updated.push_str(&text[..bp + 1]);
@@ -242,6 +262,26 @@ mod tests {
         assert!(g1.contains("\"java/res/drawable-xhdpi/app_banner.png\""));
         assert!(c1.contains("\"sponsorblock.inf.re\""));
         assert!(d1.contains("tizentube-userscript"));
+        assert!(d1.contains("Element* trigger_el = CreateRawElement(html_names::kScriptTag);"));
+        assert!(d1.contains(&format!(
+            "trigger_el->setTextContent(String(\"{DOM_CONTENT_LOADED_TRIGGER_JS}\"));"
+        )));
+        assert!(d1.contains("document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }))"));
+        assert!(d1.contains("window.dispatchEvent(new Event('DOMContentLoaded'))"));
+        assert!(d1.contains("window.addEventListener('load', fire, { once: true });"));
+        assert!(d1.contains("setTimeout(fire, 500);"));
+        assert!(d1.contains("setTimeout(fire, 1500);"));
+        assert!(d1.contains("setTimeout(fire, 3000);"));
+        let trigger_pos = d1
+            .find("head()->AppendChild(trigger_el);")
+            .expect("trigger_el append missing");
+        let script_pos = d1
+            .find("head()->AppendChild(script_el);")
+            .expect("script_el append missing");
+        assert!(
+            trigger_pos < script_pos,
+            "trigger_el must be appended before script_el"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

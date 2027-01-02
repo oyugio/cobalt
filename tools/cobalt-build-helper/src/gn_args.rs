@@ -19,11 +19,6 @@ pub fn build_overrides(
     mem_gb: u64,
 ) -> Vec<(&'static str, &'static str)> {
     let mut overrides = Vec::new();
-    set_override(
-        &mut overrides,
-        "v8_enable_webassembly",
-        if lean_build { "false" } else { "true" },
-    );
     set_override(&mut overrides, "cc_wrapper", "\"ccache\"");
 
     // Fast build: minimize compile/link time and RAM while keeping runtime features intact.
@@ -246,6 +241,25 @@ mod tests {
     fn arm_guard_sets_single_link_on_low_mem() {
         let ov = build_overrides("android-arm", "qa", false, false, false, 16);
         assert!(ov.contains(&("concurrent_links", "1")));
+    }
+
+    #[test]
+    fn lean_build_omits_v8_enable_webassembly_and_disables_nacl_and_debugging() {
+        for lean_build in [false, true] {
+            let ov = build_overrides("android-arm", "gold", true, lean_build, false, 16);
+            assert!(!ov.iter().any(|(k, _)| *k == "v8_enable_webassembly"));
+        }
+
+        let lean_ov = build_overrides("android-arm", "gold", true, true, false, 16);
+        assert!(lean_ov.contains(&("enable_nacl", "false")));
+        assert!(lean_ov.contains(&("v8_enable_debugging_features", "false")));
+
+        let devel_ov = build_overrides("android-arm", "devel", true, true, false, 16);
+        assert!(!devel_ov.iter().any(|(k, _)| *k == "v8_enable_webassembly"));
+        assert!(!devel_ov.iter().any(|(k, _)| *k == "enable_nacl"));
+        assert!(!devel_ov
+            .iter()
+            .any(|(k, _)| *k == "v8_enable_debugging_features"));
     }
 
     #[test]
